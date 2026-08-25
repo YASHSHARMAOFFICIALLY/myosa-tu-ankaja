@@ -92,7 +92,9 @@ The pipeline has four stages:
 * **Custom Chaotic Environment:** A physical mirrored box with rotating LEDs, moving discs, and agitated air particles creates a highly dynamic sensory input.
 * **Digit-Picking Algorithm:** An array-based BitPicker processes sensor data into true random numbers.
 * **Cryptographic Conditioning:** A Rust engine applies SHA-256 whitening, entropy pooling with per-source quality weighting, and a ChaCha20 DRBG with key ratcheting.
-* **Continuous Health Monitoring:** SP 800-90B repetition-count and adaptive-proportion tests run on every sample; a stuck sensor is detected and discounted automatically.
+* **Continuous Health Monitoring:** SP 800-90B repetition-count and adaptive-proportion tests run on every sample; a stuck sensor is detected and discounted automatically, with hysteresis on recovery.
+* **Measured Independence, Not Assumed:** Pairwise Pearson correlation between sources discounts channels that move together, so 21 sensors are never counted as 21 independent sources without evidence.
+* **Documented Threat Model:** What the system defends against — and, just as importantly, what it does not — is stated explicitly rather than left implied.
 * **NIST Validated:** The generated numbers pass **15/15 NIST SP 800-22** statistical tests, and SP 800-90B conditioning analysis certifies **full entropy** (256/256 bits out).
 
 ---
@@ -161,6 +163,37 @@ uint16_t adc_noise = analogRead(ADC_PIN);
 
 **Why these resistor values?** The 2 kΩ pull-up sets the drain load line so that the operating point sits in the high-transconductance region, amplifying small channel-noise fluctuations into millivolt-scale swings that the ESP32 ADC can resolve. The 82 Ω gate resistor damps the gate capacitance and prevents ringing on the DAC edge, which would otherwise inject a deterministic, periodic artifact into the noise.
 
+
+#### Entropy Source Analysis — where the randomness actually comes from
+
+It is tempting to say "MOSFET thermal noise" and stop there. We ran the numbers instead, because the honest answer shaped the design.
+
+Johnson-Nyquist noise across the 2 kΩ drain resistor has spectral density:
+
+```plaintext
+v_n = sqrt(4 * k * T * R)
+    = sqrt(4 * 1.380649e-23 J/K * 300 K * 2000 ohm)
+    = 5.76 nV/sqrt(Hz)
+```
+
+Integrated over a generous 100 kHz bandwidth, that is **1.82 µV RMS**. The ESP32's 12-bit ADC at 3.3 V full scale has an LSB of:
+
+```plaintext
+LSB = 3.3 V / 4096 = 0.806 mV
+```
+
+Thermal noise is therefore roughly **443× smaller than a single ADC count**. Pure Johnson noise is physically real but *invisible to this ADC* — it cannot be what we are digitizing.
+
+So what is? Three things, in descending order of contribution:
+
+1. **Gate-sweep through the transition region.** Each DAC step is 3.3 V / 256 = **12.89 mV**. In the MOSFET's transition region the drain voltage is a steep, highly non-linear function of gate voltage, so a single DAC step swings the drain by many ADC counts. Because the gate value is redrawn every cycle, the operating point never settles — the drain sits where small perturbations are maximally amplified.
+2. **ADC and reference noise at the sampling instant.** The ESP32 SAR ADC has well-documented non-linearity and reference noise on the order of several LSBs, which becomes a genuine physical noise term once the signal is parked in the high-gain region.
+3. **Sampling-time jitter.** The sample is taken on a 10 ms software loop (100 Hz), not a hardware timer, so scheduling jitter shifts *when* the steep transition curve is sampled — converting timing uncertainty into amplitude uncertainty.
+
+This is why the design sweeps the gate rather than fixing the bias, and why the output is mixed with `micros()` timing and multi-sensor data before use. It also explains our first prototype's failure (see Design Decisions).
+
+**The crucial point:** we do not *claim* an entropy rate from theory. We **measure** it with NIST SP 800-90B, which credits the raw source with 7.109 bits of min-entropy per byte using the most pessimistic of its estimators. A physical-mechanism argument can be wrong; a measured min-entropy bound over 500,000 samples is much harder to argue with.
+
 ### **2. Chaotic Hardware Environment**
 
 To gather unpredictable digital data, a 45 cm × 45 cm box with a rough mirrored inner wall houses multiple independent stimuli:
@@ -186,7 +219,38 @@ entropy_state ^= (uint32_t)analogRead(ADC_PIN) ^ ((uint32_t)micros() << 16);
 
 Entropy bytes are published to the MQTT broker in batches, decoupling the sampling rate from network conditions.
 
-### **4. Software Entropy Pipeline (Rust Engine)**
+### **4. Wire Protocol & Data Flow**
+
+Entropy travels from silicon to browser across four processes. Keeping the stages decoupled means a slow consumer can never stall the sampler, and a WiFi dropout costs entropy rate rather than correctness.
+
+```plaintext
+  MOSFET + MYOSA sensors
+        │  analog / I2C / UART
+        ▼
+  ESP32 (MYOSA Motherboard)          10 ms sample loop (100 Hz)
+        │  MQTT publish
+        │  topic:    entropy-vault/raw
+        │  payload:  raw bytes, 64 B per message
+        │  QoS:      1 (at-least-once)
+        │  interval: 500 ms
+        ▼
+  Eclipse Mosquitto broker           username/password auth
+        │  MQTT subscribe
+        ▼
+  Rust entropy-engine                pool -> health -> whiten -> DRBG
+        │  HTTP (axum REST API)
+        ▼
+  Next.js dashboard                  polls every 3 s
+```
+
+**Design notes on the wire format:**
+
+- The payload is **raw bytes, not JSON**. Any text encoding would impose structure on the byte distribution — base64 alone would cap the achievable min-entropy at 6 bits/byte and skew the SP 800-90B estimates. The engine ingests exactly what the ADC produced.
+- **QoS 1** is deliberate. QoS 0 would silently drop entropy under load; QoS 2 costs a four-way handshake for a guarantee we do not need, since duplicate delivery is harmless — the pool hashes rather than accumulates, so a replayed message cannot inflate the entropy estimate.
+- **Batching 64 bytes per publish** amortises the MQTT header (a few bytes of framing per message) and keeps the sampler's 100 Hz loop independent of network round-trip time.
+- The engine tags each message with a **source ID**, so the quality module can score channels independently rather than treating the stream as one undifferentiated blob.
+
+### **5. Software Entropy Pipeline (Rust Engine)**
 
 Raw hardware entropy is never handed to an application directly — biased ADC readings and correlated sensor channels have to be conditioned first. The Rust backend implements a four-stage pipeline modelled on NIST SP 800-90B:
 
@@ -209,19 +273,73 @@ The counter is a `u32`, supporting roughly 137 GB of output before wrap. Interme
 
 **c) ChaCha20 DRBG with forward secrecy.** A 256-bit key derived from the pool seeds a ChaCha20 stream generator. A mandatory reseed happens every 1 MiB of output. After each `fill()`, the key is **ratcheted** forward — the next 32 keystream bytes replace the key — so compromising the current state does not reveal any past output.
 
-**d) Continuous health testing.** Every sample is checked against SP 800-90B health tests before it is trusted:
+**d) Continuous health testing and source scoring.** Every sample is screened against SP 800-90B health tests before it is allowed to influence output, and every source is scored for min-entropy and independence. These two stages are what separate a measured entropy source from a hopeful one, so they are covered in detail in Features 6 and 7.
 
-| Test | Purpose | Failure condition |
-|---|---|---|
-| Repetition Count Test (§4.4.1) | Detect a stuck or disconnected source | 20 identical consecutive bytes |
-| Adaptive Proportion Test (§4.4.2) | Detect a source collapsing toward one value | Excess frequency of the most common value in a window |
-| Degradation check | Detect a slow drift in sample distribution | Min-entropy falling below the source threshold |
-
-On top of this, a per-source quality module maintains an EWMA-smoothed min-entropy estimate per sensor and computes **pairwise Pearson correlation** between sources. If two channels start moving together — for example, if the fan vibration begins driving both the gyroscope and the particle sensor — the correlated pair's entropy contribution is discounted rather than double-counted. This is the difference between claiming 21 independent sources and actually having them.
+**Why this ordering matters.** Conditioning must come *after* health testing, never before. SHA-256 makes any input look uniform — feed it a stuck sensor reading the same byte forever and the output is still statistically flawless white noise with zero real entropy. Running the health tests on raw samples, before whitening, is the only way the failure is visible at all.
 
 The engine ships with **96 automated tests** covering the pool, whitening, DRBG, health tests, parser, and OTP paths.
 
-### **5. NIST Compliance & Validation**
+### **6. Entropy Accounting & Source Independence**
+
+Twenty-one sensor channels do not equal twenty-one independent entropy sources. Getting this wrong is the single most common way a DIY TRNG overstates its own security, so the engine measures independence rather than assuming it.
+
+**Per-source scoring.** Every source carries a live profile with these thresholds:
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| `MIN_OBSERVATIONS` | 10 | Samples required before a source's estimate is trusted at all |
+| `EWMA_ALPHA` | 0.15 | Smoothing factor — the estimate tracks drift without reacting to one bad sample |
+| `DEGRADATION_THRESHOLD` | 4.0 bits/byte | Below this, the source is flagged degraded |
+| `FAILURE_THRESHOLD` | 1.0 bits/byte | Below this, the source is treated as stuck/failed |
+
+Estimates are smoothed with an exponentially weighted moving average rather than a simple mean, so a source that slowly degrades — a sensor drifting as the box warms up — is caught, while a single anomalous sample does not knock a healthy source offline.
+
+**Cross-source correlation.** For each *pair* of sources the engine maintains a rolling byte-distribution fingerprint and computes the **Pearson correlation coefficient** between them:
+
+| Pearson \|r\| | Classification | Action |
+|---|---|---|
+| > 0.7 | High correlation | Heavy discount — the pair is treated as close to a single source |
+| > 0.4 | Moderate correlation | Partial discount |
+| ≤ 0.4 | Independent | Full contribution counted |
+
+Correlation is only evaluated after `MIN_CORRELATION_SAMPLES` (10) observations per pair, so early noise cannot trigger a spurious discount.
+
+**Why the pool is hash-based, not additive.** The pool updates as:
+
+```plaintext
+new_state = SHA-256(state || input)
+```
+
+This has a property that a simple XOR or concatenation accumulator does not: mixing in *low-quality or even attacker-chosen data cannot reduce* the entropy already in the pool. An adversary who fully controls one sensor can add nothing, but cannot subtract. The raw pool state is never exposed — `derive_seed()` applies domain separation to emit a DRBG seed without revealing internals.
+
+Together these give an entropy figure that is conservative by construction: sources must earn their contribution by demonstrating both sufficient min-entropy *and* independence from every other source.
+
+### **7. Health Monitoring, Failure Modes & Recovery**
+
+A TRNG that fails silently is worse than no TRNG, because downstream code keeps trusting it. Every sample is screened before it is allowed to influence output.
+
+| Test | Parameter | Trips when | Catches |
+|---|---|---|---|
+| Repetition Count (§4.4.1) | cutoff = 20 | 20 identical consecutive bytes | Disconnected sensor, shorted ADC pin, crashed firmware |
+| Adaptive Proportion (§4.4.2) | window = 4096 B, cutoff = 50% | One byte value exceeds half the window | Source collapsing toward a constant; stuck-at-rail faults |
+| Degradation check | ≥ 25% unique values, samples ≥ 64 B | Too few distinct byte values appear | Reduced-range output, e.g. an ADC losing its upper bits |
+
+**Status model.** The monitor reports `Healthy`, `Warning`, or `Failed`. Recovery from `Failed` is deliberately asymmetric: it requires `RECOVERY_THRESHOLD` = **5 consecutive healthy observations**. A flaky source that alternates pass/fail would otherwise oscillate between states and flood consumers with contradictory status — hysteresis is the standard fix and it is what we implemented.
+
+**Bounded memory under attack.** The proportion window caps incoming samples at `MAX_SAMPLE_SIZE` = 65,536 bytes. Without this, a malicious or malfunctioning publisher could push an enormous payload and spike engine memory — a denial-of-service against the entropy service itself.
+
+**Concrete failure walkthrough — the PMS5003 UART cable comes loose:**
+
+1. The sensor's UART reads return a constant value.
+2. The Repetition Count Test trips after 20 identical bytes; that source is marked `Failed`.
+3. The quality module's min-entropy estimate for the source falls below `FAILURE_THRESHOLD`, so its contribution is discounted to nothing.
+4. The pool keeps accumulating from the MOSFET, IMU, and light channels — **output continues, at a lower measured entropy rate.**
+5. The dashboard's Entropy Engine page shows the source red.
+6. When the cable is reseated, 5 consecutive healthy samples are required before the source is trusted again.
+
+Graceful degradation, not silent failure, and not a hard stop.
+
+### **8. NIST Compliance & Validation**
 
 Statistical validation was performed at two levels: SP 800-22 for output randomness and SP 800-90B for entropy-source quality.
 
@@ -322,7 +440,31 @@ epsilon = 2^(-59.23561681352755137891): FIPS 140-3 IG D.K Resolution 19 Full Ent
 
 The output carries 255.99999999999999963 bits of entropy in a 256-bit block — this qualifies as **full entropy** under FIPS 140-3 IG D.K Resolution 19, since SHA-256's conditioning security strength is 256.
 
-### **6. OTP Generation**
+### **9. Threat Model & Security Boundaries**
+
+Being explicit about what a system does *not* defend against is part of designing an entropy source. Ours targets low-to-moderate priority security applications, and the boundaries below are why.
+
+**Defended against:**
+
+| Threat | Mitigation |
+|---|---|
+| Algorithmic prediction (attacker reads the source code) | Output depends on analog measurements, not on any seed derivable from the program |
+| Silent source failure | Continuous SP 800-90B health tests + per-source quality scoring (Features 6–7) |
+| Over-counting correlated sources | Pairwise Pearson correlation discounting |
+| One compromised sensor | Hash-based pool — a controlled source can add nothing but cannot subtract entropy |
+| State compromise revealing past output | ChaCha20 key ratcheting after every `fill()` gives forward secrecy |
+| Output-stream bias from raw ADC skew | SHA-256 conditioning, certified full entropy under FIPS 140-3 IG D.K |
+| Memory exhaustion via oversized payload | 64 KB sample cap in the health monitor |
+
+**Explicitly NOT defended against:**
+
+- **A local network attacker.** MQTT runs over plaintext TCP with username/password auth. Anyone on the LAN can read the raw entropy stream in transit, and raw entropy read by an attacker is entropy that attacker now shares. **Adding TLS/mTLS is the single most important hardening step and is listed first in Contribution Notes.** Until then, treat the broker network as trusted.
+- **Physical access to the box.** An attacker who can illuminate the light sensor, hold the IMU still, and clamp the MOSFET gate reduces available entropy. The health tests will *detect* the resulting degradation, but detection is not prevention.
+- **A malicious MQTT publisher.** Anyone who can reach the broker can inject bytes. The hash-based pool means injected data cannot lower the pool's entropy, but it can inflate the *apparent* sample rate.
+- **Side-channel and EM analysis.** Out of scope; no shielding or constant-time analog path was attempted.
+- **Certification.** We ran the NIST SP 800-22 and SP 800-90B *tools* and report their output honestly. That is validation evidence, **not** a NIST or FIPS certification, which requires an accredited laboratory. We make no certification claim.
+
+### **10. OTP Generation**
 
 One-time passwords are generated by combining a hardware random number with a microsecond timestamp:
 
@@ -334,7 +476,7 @@ This produces a 6-digit code. The random number comes from TU Ankaja hardware �
 
 The modulo introduces a negligible bias: SHA-256's 256-bit output reduced mod 10^6 has a modulo-bias on the order of 2^-236, far below any practical threshold.
 
-### **7. Real-Time Dashboard (Next.js)**
+### **11. Real-Time Dashboard (Next.js)**
 
 Three pages, each serving a different purpose:
 
@@ -342,7 +484,7 @@ Three pages, each serving a different purpose:
 - **Raw Data Viewer** — live sensor graphs for all 21 channels, updating every 3 seconds straight off the MQTT stream.
 - **Entropy Engine** — pipeline statistics, per-source quality scores, and the live SP 800-90B health status of the entropy source.
 
-### **8. MYOSA Libraries & Modules Used**
+### **12. MYOSA Libraries & Modules Used**
 
 | MYOSA Module | Library / Interface | Purpose |
 |---|---|---|
@@ -354,7 +496,7 @@ Three pages, each serving a different purpose:
 
 > **Note:** The PMS5003 is an external sensor not included in the standard MYOSA kit. It was added to increase the number of independent entropy sources.
 
-### **9. Design Decisions & Challenges**
+### **13. Design Decisions & Challenges**
 
 **Why not just use the ESP32's built-in `esp_random()`?** It is a hardware RNG, but it is a single opaque source with no way to inspect or health-check it. We use it only to *drive the MOSFET gate*, never as an entropy source — deliberately, so that the entropy in the output comes from the analog domain rather than from the chip vendor's black box.
 
@@ -363,6 +505,30 @@ Three pages, each serving a different purpose:
 **Correlated sensors inflate entropy estimates.** Early on we summed per-sensor entropy estimates and got an implausibly high total. The fan vibration was driving the accelerometer and the gyroscope in lockstep. Adding pairwise Pearson correlation tracking to the quality module (Feature 4) discounted the correlated pair and produced an honest number.
 
 **MQTT decoupling.** Sampling directly over a serial link tied the entropy rate to the host's polling loop. Publishing batched entropy bytes over MQTT lets the ESP32 sample at its own rate and survive transient WiFi loss without stalling the pipeline.
+
+### **14. How TU Ankaja Compares**
+
+| Approach | Entropy source | Inspectable? | Health monitored? | Cost | Trade-off |
+|---|---|---|---|---|---|
+| `rand()` / Mersenne Twister | None — deterministic | Yes | No | Free | Fully predictable from the seed; never acceptable for keys |
+| `/dev/urandom` | OS pool (interrupts, timing) | Partially | By the kernel | Free | Excellent in practice, but unavailable on bare-metal MCUs |
+| Intel RDRAND | On-die thermal noise | **No — opaque** | Internal only | Built in | Strong, but you must trust the vendor's unauditable black box |
+| ESP32 `esp_random()` | On-die RNG | **No — opaque** | None exposed | Built in | Convenient; no way to detect degradation |
+| Avalanche-diode TRNG board | Reverse-biased junction noise | Yes | Varies | ~$50–200 | Excellent entropy density; extra hardware, single source |
+| **TU Ankaja** | MOSFET transition-region noise + 21 sensor channels | **Yes — fully open** | **Yes, continuously, per source** | ~$25 in parts | Lower raw rate than a dedicated diode board; auditable end to end and fails loudly |
+
+The design point is not "the fastest entropy" — it is **auditability**. Every stage, from the resistor values to the DRBG ratchet, is open and measurable, and the system reports its own health rather than asking to be trusted.
+
+### **15. Known Limitations & Future Work**
+
+Stated plainly, because a validation report that lists no weaknesses has usually not looked hard enough.
+
+1. **MQTT is unencrypted.** The most significant weakness. Entropy in transit is readable on the LAN. TLS/mTLS is the top priority.
+2. **Sample size below the NIST recommendation.** The SP 800-90B run used 500,000 samples; the tool warns that it prefers ≥ 1,000,000. Our estimate is usable but should be re-run on a longer capture.
+3. **Modest throughput.** A 100 Hz sample loop with 64-byte publishes every 500 ms is fine for OTPs and nonces, but it is not a high-rate entropy service. A hardware-timer-driven sampler with DMA would raise this substantially.
+4. **Environmental dependence is uncharacterised.** Entropy rate almost certainly varies with temperature, ambient light, and how much dust is in the box. We have not measured that curve — it is listed in Contribution Notes.
+5. **Sampling uses a software loop, not a hardware timer.** Loop jitter currently *helps* entropy, but it also means the sample rate is not deterministic, which complicates precise rate accounting.
+6. **Single-board deployment.** All sources share one ESP32, one power rail, and one clock. A power-supply fault is a common-mode failure across every channel simultaneously — correlation tracking would flag it, but the architecture cannot avoid it.
 
 ---
 
